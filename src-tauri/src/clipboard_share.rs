@@ -16,9 +16,6 @@
 //! par fichier. Pas de SQLite sur SMB : les verrous y sont peu fiables, alors
 //! qu'un fichier écrit en `.tmp` puis renommé est atomique.
 
-// Le module n'est pas encore branché sur l'app (étape 2 du plan).
-#![allow(dead_code)]
-
 use argon2::Argon2;
 use chacha20poly1305::aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -28,7 +25,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 4] = b"W2L1";
@@ -146,10 +143,6 @@ impl ShareStore {
         }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Chiffre et écrit `text` dans une nouvelle entrée, puis applique la rétention.
     pub fn push(&self, text: &str) -> Result<Entry> {
         if text.len() as u64 > MAX_FILE_SIZE - 1024 {
@@ -232,6 +225,8 @@ impl ShareStore {
     }
 
     /// Applique la rétention. Renvoie le nombre d'entrées supprimées.
+    /// (En prod, la purge passe par `push` ; gardé pour les tests.)
+    #[allow(dead_code)]
     pub fn purge(&self) -> Result<usize> {
         self.purge_at(now_ms())
     }
@@ -376,6 +371,101 @@ impl ShareStore {
             )
             .ok()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Intégration Tauri
+// ---------------------------------------------------------------------------
+
+/// État géré par Tauri : `None` si la feature est désactivée ou mal configurée.
+pub struct ClipState(pub Option<Arc<ShareStore>>);
+
+/// Événements émis vers le frontend.
+pub const EVENT_PICK: &str = "clip-pick";
+pub const EVENT_PUSHED: &str = "clip-pushed";
+
+/// Résultat d'un push déclenché par raccourci (payload de `clip-pushed`).
+#[derive(Debug, Clone, Serialize)]
+pub struct PushOutcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+fn store_from(state: &ClipState) -> std::result::Result<Arc<ShareStore>, String> {
+    state
+        .0
+        .clone()
+        .ok_or_else(|| "Presse-papier partagé désactivé (voir config.json)".to_string())
+}
+
+// Les accès au partage (SMB) peuvent bloquer plusieurs secondes : on les sort
+// du thread principal pour ne pas figer l'UI.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> std::result::Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn share_push(
+    state: tauri::State<'_, ClipState>,
+    text: String,
+) -> std::result::Result<Entry, String> {
+    let store = store_from(&state)?;
+    blocking(move || store.push(&text)).await
+}
+
+#[tauri::command]
+pub async fn share_list(
+    state: tauri::State<'_, ClipState>,
+) -> std::result::Result<ListResult, String> {
+    let store = store_from(&state)?;
+    blocking(move || store.list()).await
+}
+
+#[tauri::command]
+pub async fn share_delete(
+    state: tauri::State<'_, ClipState>,
+    id: String,
+) -> std::result::Result<(), String> {
+    let store = store_from(&state)?;
+    blocking(move || store.delete(&id)).await
+}
+
+/// Lit le presse-papier local et le pousse sur le partage, hors thread
+/// principal. Le résultat est émis en `clip-pushed` (toast côté UI) et logué.
+pub fn push_local_clipboard(app: &tauri::AppHandle) {
+    use tauri::{Emitter, Manager};
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let outcome = (|| -> std::result::Result<String, String> {
+            let store = store_from(&app.state::<ClipState>())?;
+            let text = app
+                .clipboard()
+                .read_text()
+                .map_err(|e| format!("Lecture du presse-papier impossible : {e}"))?;
+            if text.is_empty() {
+                return Err("Presse-papier vide".to_string());
+            }
+            let entry = store.push(&text).map_err(|e| e.to_string())?;
+            Ok(format!("Envoyé ({} caractères)", entry.text.chars().count()))
+        })();
+        let outcome = match outcome {
+            Ok(message) => PushOutcome { ok: true, message },
+            Err(message) => PushOutcome { ok: false, message },
+        };
+        if outcome.ok {
+            println!("📋 clip-push : {}", outcome.message);
+        } else {
+            eprintln!("⚠️ clip-push : {}", outcome.message);
+        }
+        let _ = app.emit(EVENT_PUSHED, outcome);
+    });
 }
 
 /// Nom d'hôte de la machine, nettoyé pour servir dans un nom de fichier.

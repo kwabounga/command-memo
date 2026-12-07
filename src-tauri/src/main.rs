@@ -11,6 +11,13 @@ fn default_offset_y() -> i32 {
     0
 }
 
+fn default_clipboard_retention_days() -> u64 {
+    7
+}
+fn default_clipboard_max_entries() -> usize {
+    50
+}
+
 #[derive(Debug, Deserialize)]
 struct AppConfig {
     shortcut: String,
@@ -20,6 +27,32 @@ struct AppConfig {
 
     #[serde(default = "default_offset_y")]
     offset_y: i32,
+
+    // --- Presse-papier partagé (voir clipboard_share.rs) ---
+    #[serde(default)]
+    clipboard_enabled: bool,
+    /// Dossier commun (point de montage SMB sous Linux, chemin UNC sous Windows).
+    #[serde(default)]
+    clipboard_share_path: Option<String>,
+    /// Passphrase commune à tous les postes (clé de chiffrement des entrées).
+    #[serde(default)]
+    clipboard_passphrase: Option<String>,
+    /// 0 = pas de limite d'âge.
+    #[serde(default = "default_clipboard_retention_days")]
+    clipboard_retention_days: u64,
+    /// 0 = pas de limite de nombre.
+    #[serde(default = "default_clipboard_max_entries")]
+    clipboard_max_entries: usize,
+    /// Windows uniquement (étape 4) : pousse automatiquement chaque copie.
+    #[serde(default)]
+    #[allow(dead_code)]
+    clipboard_auto_capture: bool,
+    /// Raccourcis globaux (Windows/macOS/X11 ; sous Wayland, utiliser
+    /// `command-memo --clip-push` / `--clip-pick` dans un raccourci du bureau).
+    #[serde(default)]
+    clipboard_push_shortcut: Option<String>,
+    #[serde(default)]
+    clipboard_pick_shortcut: Option<String>,
 }
 
 use once_cell::sync::Lazy;
@@ -27,13 +60,16 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tauri::path::BaseDirectory;
 use tauri::PhysicalPosition;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent, Wry,
+    Emitter, Manager, WindowEvent, Wry,
 };
+use clipboard_share::{ClipState, Retention, ShareStore};
 use tauri_plugin_dialog;
 use tauri_plugin_fs;
 use tauri_plugin_autostart;
@@ -112,6 +148,114 @@ fn load_config() -> AppConfig {
 
 static CONFIG: Lazy<AppConfig> = Lazy::new(|| load_config());
 
+/// Construit le store du presse-papier partagé depuis la config, ou `None`
+/// (avec un message) si la feature est désactivée ou incomplète.
+fn build_clip_store() -> Option<Arc<ShareStore>> {
+    if !CONFIG.clipboard_enabled {
+        return None;
+    }
+    let path = CONFIG.clipboard_share_path.as_deref().filter(|p| !p.is_empty());
+    let pass = CONFIG.clipboard_passphrase.as_deref().filter(|p| !p.is_empty());
+    let (Some(path), Some(pass)) = (path, pass) else {
+        eprintln!(
+            "⚠️ clipboard_enabled mais clipboard_share_path / clipboard_passphrase manquant : feature désactivée"
+        );
+        return None;
+    };
+    let retention = Retention {
+        max_age: (CONFIG.clipboard_retention_days > 0)
+            .then(|| Duration::from_secs(CONFIG.clipboard_retention_days * 86_400)),
+        max_entries: (CONFIG.clipboard_max_entries > 0).then_some(CONFIG.clipboard_max_entries),
+    };
+    println!("📋 Presse-papier partagé : {path}");
+    Some(Arc::new(ShareStore::new(
+        path,
+        pass,
+        clipboard_share::local_hostname(),
+        retention,
+    )))
+}
+
+/// Raccourcis globaux du presse-papier partagé, parsés une seule fois
+/// (`None` si absent, invalide, ou feature désactivée).
+fn parse_clip_shortcut(raw: &Option<String>, name: &str) -> Option<Shortcut> {
+    if !CONFIG.clipboard_enabled {
+        return None;
+    }
+    let raw = raw.as_deref().filter(|s| !s.is_empty())?;
+    match Shortcut::from_str(raw) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("⚠️ {name} invalide ({raw}) : {e:?}");
+            None
+        }
+    }
+}
+static CLIP_PUSH_SHORTCUT: Lazy<Option<Shortcut>> =
+    Lazy::new(|| parse_clip_shortcut(&CONFIG.clipboard_push_shortcut, "clipboard_push_shortcut"));
+static CLIP_PICK_SHORTCUT: Lazy<Option<Shortcut>> =
+    Lazy::new(|| parse_clip_shortcut(&CONFIG.clipboard_pick_shortcut, "clipboard_pick_shortcut"));
+
+const ARG_CLIP_PUSH: &str = "--clip-push";
+const ARG_CLIP_PICK: &str = "--clip-pick";
+
+/// Action demandée par les arguments de la ligne de commande (relance via
+/// single-instance ou premier lancement).
+enum CliAction {
+    ClipPush,
+    ClipPick,
+    None,
+}
+
+fn cli_action(args: &[String]) -> CliAction {
+    // args[0] = chemin du binaire.
+    let flags = args.iter().skip(1);
+    for a in flags {
+        match a.as_str() {
+            ARG_CLIP_PUSH => return CliAction::ClipPush,
+            ARG_CLIP_PICK => return CliAction::ClipPick,
+            _ => {}
+        }
+    }
+    CliAction::None
+}
+
+/// Affiche la fenêtre principale et demande au frontend le mode "picker".
+fn show_clip_picker(app: &tauri::AppHandle) {
+    if app.state::<ClipState>().0.is_none() {
+        eprintln!("⚠️ clip-pick ignoré : presse-papier partagé désactivé");
+        return;
+    }
+    let window = app.get_webview_window("main").unwrap();
+    if !window.is_visible().unwrap_or(false) {
+        if is_wayland() {
+            PENDING_WAYLAND_RESIZE.store(true, Ordering::SeqCst);
+        }
+        let _ = show_on_active_monitor(app, &window);
+    } else {
+        let _ = window.set_focus();
+    }
+    let _ = app.emit(clipboard_share::EVENT_PICK, ());
+}
+
+/// Exécute l'action CLI. Renvoie `false` si aucun flag reconnu.
+fn run_cli_action(app: &tauri::AppHandle, args: &[String]) -> bool {
+    match cli_action(args) {
+        CliAction::ClipPush => clipboard_share::push_local_clipboard(app),
+        CliAction::ClipPick => show_clip_picker(app),
+        CliAction::None => return false,
+    }
+    true
+}
+
+/// Raccourcis enregistrés auprès de global-shortcut (principal + clipboard).
+fn all_shortcuts() -> Vec<Shortcut> {
+    let mut v = vec![Shortcut::from_str(&CONFIG.shortcut).expect("Invalid shortcut in config")];
+    v.extend(CLIP_PUSH_SHORTCUT.iter().copied());
+    v.extend(CLIP_PICK_SHORTCUT.iter().copied());
+    v
+}
+
 #[tauri::command]
 fn list_user_icons(app: tauri::AppHandle) -> Vec<String> {
     let dir = ensure_icon_dir(&app);
@@ -138,8 +282,12 @@ fn main() {
         // ✅ Single instance : doit être le premier plugin enregistré.
         // Relance sur un raccourci clavier système (ex: GNOME Custom Shortcut)
         // -> toggle la fenêtre déjà lancée au lieu d'ouvrir une 2e instance.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            toggle_main_window(app);
+        // Arguments `--clip-push` / `--clip-pick` : actions du presse-papier
+        // partagé (raccourcis bureau sous Wayland), sinon toggle classique.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !run_cli_action(app, &args) {
+                toggle_main_window(app);
+            }
         }))
         // ✅ Auto-update (msi Windows / AppImage Linux)
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -162,7 +310,13 @@ fn main() {
                     match event.state {
                         ShortcutState::Pressed => {
                             println!("🔵 Pressed: {:?}", shortcut);
-                            toggle_main_window(app);
+                            if CLIP_PUSH_SHORTCUT.as_ref() == Some(shortcut) {
+                                clipboard_share::push_local_clipboard(app);
+                            } else if CLIP_PICK_SHORTCUT.as_ref() == Some(shortcut) {
+                                show_clip_picker(app);
+                            } else {
+                                toggle_main_window(app);
+                            }
                         }
                         ShortcutState::Released => {
                             println!("⚪ Released: {:?}", shortcut);
@@ -171,7 +325,14 @@ fn main() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![get_user_icon_dir, list_user_icons,])
+        .manage(ClipState(build_clip_store()))
+        .invoke_handler(tauri::generate_handler![
+            get_user_icon_dir,
+            list_user_icons,
+            clipboard_share::share_push,
+            clipboard_share::share_list,
+            clipboard_share::share_delete,
+        ])
         // ✅ SQL plugin
         .plugin(
             Builder::default()
@@ -256,20 +417,20 @@ fn main() {
             let window = app.get_webview_window("main").unwrap();
 
             /* shortcut part  */
-            let custom_shortcut =
-                Shortcut::from_str(&CONFIG.shortcut).expect("Invalid shortcut in config");
             // ✅ CRUCIAL POUR WINDOWS
             window.set_decorations(false)?;
 
             let shortcuts = app.state::<GlobalShortcut<Wry>>();
 
-            // Désenregistre la hotkey au cas où
-            let _ = shortcuts.unregister(custom_shortcut);
+            for custom_shortcut in all_shortcuts() {
+                // Désenregistre la hotkey au cas où
+                let _ = shortcuts.unregister(custom_shortcut);
 
-            // Enregistrement safe
-            match shortcuts.register(custom_shortcut) {
-                Ok(_) => println!("✅ Hotkey enregistrée : {}", custom_shortcut),
-                Err(e) => eprintln!("⚠️ Impossible d'enregistrer la hotkey : {:?}", e),
+                // Enregistrement safe
+                match shortcuts.register(custom_shortcut) {
+                    Ok(_) => println!("✅ Hotkey enregistrée : {}", custom_shortcut),
+                    Err(e) => eprintln!("⚠️ Impossible d'enregistrer la hotkey : {:?}", e),
+                }
             }
 
             /* !shortcut part  */
@@ -310,15 +471,21 @@ fn main() {
                 .build(app)?;
 
             /* !tray part  */
+
+            // Premier lancement avec `--clip-push` / `--clip-pick` (l'app ne
+            // tournait pas encore) : même traitement qu'une relance.
+            let args: Vec<String> = std::env::args().collect();
+            run_cli_action(app.handle(), &args);
+
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { .. } => {
-                // Désenregistre la hotkey à la fermeture
-                let custom_shortcut =
-                    Shortcut::from_str(&CONFIG.shortcut).expect("Invalid shortcut in config");
+                // Désenregistre les hotkeys à la fermeture
                 let shortcuts = window.state::<GlobalShortcut<Wry>>();
-                let _ = shortcuts.unregister(custom_shortcut);
+                for custom_shortcut in all_shortcuts() {
+                    let _ = shortcuts.unregister(custom_shortcut);
+                }
             }
             WindowEvent::Focused(true) => {
                 // La fenêtre vient d'être mappée par le compositeur : sous
@@ -384,4 +551,29 @@ fn show_on_active_monitor(
     window.show()?;
     window.set_focus()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(args: &[&str]) -> &'static str {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        match cli_action(&args) {
+            CliAction::ClipPush => "push",
+            CliAction::ClipPick => "pick",
+            CliAction::None => "none",
+        }
+    }
+
+    #[test]
+    fn cli_action_parsing() {
+        assert_eq!(action(&["/usr/bin/command-memo"]), "none");
+        assert_eq!(action(&["/usr/bin/command-memo", "--clip-push"]), "push");
+        assert_eq!(action(&["/usr/bin/command-memo", "--clip-pick"]), "pick");
+        assert_eq!(action(&["/usr/bin/command-memo", "--autostart", "--clip-pick"]), "pick");
+        // Le chemin du binaire (args[0]) n'est jamais interprété comme flag.
+        assert_eq!(action(&["--clip-push"]), "none");
+        assert_eq!(action(&[]), "none");
+    }
 }
