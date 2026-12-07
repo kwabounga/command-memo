@@ -43,10 +43,6 @@ struct AppConfig {
     /// 0 = pas de limite de nombre.
     #[serde(default = "default_clipboard_max_entries")]
     clipboard_max_entries: usize,
-    /// Windows uniquement (étape 4) : pousse automatiquement chaque copie.
-    #[serde(default)]
-    #[allow(dead_code)]
-    clipboard_auto_capture: bool,
     /// Raccourcis globaux (Windows/macOS/X11 ; sous Wayland, utiliser
     /// `command-memo --clip-push` / `--clip-pick` dans un raccourci du bureau).
     #[serde(default)]
@@ -135,13 +131,52 @@ fn resize_to_current_monitor(window: &tauri::Window<Wry>) {
     let _ = window.set_focus();
 }
 
-fn load_config() -> AppConfig {
-    let path = PathBuf::from("config.json");
+/// Doit rester égal à `identifier` dans tauri.conf.json (vérifié par un test).
+/// Dupliqué ici car la config est lue avant que Tauri soit initialisé.
+const APP_IDENTIFIER: &str = "com.jychaillou.command-memo";
+const CONFIG_FILE: &str = "config.json";
 
-    let content = fs::read_to_string(&path).unwrap_or_else(|_| {
-        println!("⚠️ config.json not found, using default shortcut");
-        r#"{"shortcut":"CmdOrControl+Alt+Space","offset_x":-9,"offset_y":-1}"#.to_string()
-    });
+/// Emplacements candidats pour `config.json`, par ordre de priorité :
+/// 1. dossier de config de l'app, à côté de `commands.db` (même calcul que
+///    `app.path().app_config_dir()` de Tauri) — ex. `~/.config/<id>/`,
+///    `%APPDATA%\<id>\` ;
+/// 2. à côté de l'exécutable (emplacement historique sous Windows) ;
+/// 3. répertoire courant (historique, dépend de comment l'app est lancée).
+fn config_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(dir) = dirs::config_dir() {
+        v.push(dir.join(APP_IDENTIFIER).join(CONFIG_FILE));
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+        v.push(dir.join(CONFIG_FILE));
+    }
+    v.push(PathBuf::from(CONFIG_FILE));
+    v
+}
+
+fn load_config() -> AppConfig {
+    let candidates = config_candidates();
+    let found = candidates
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok().map(|c| (p, c)));
+
+    let content = match found {
+        Some((path, content)) => {
+            println!("⚙️ config : {}", path.display());
+            content
+        }
+        None => {
+            println!(
+                "⚠️ config.json introuvable (cherché dans : {}), config par défaut",
+                candidates
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            r#"{"shortcut":"CmdOrControl+Alt+Space","offset_x":-9,"offset_y":-1}"#.to_string()
+        }
+    };
 
     serde_json::from_str(&content).expect("❌ invalid config.json format")
 }
@@ -569,6 +604,20 @@ mod tests {
             CliAction::ClipPick => "pick",
             CliAction::None => "none",
         }
+    }
+
+    #[test]
+    fn app_identifier_matches_tauri_conf() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["identifier"], APP_IDENTIFIER);
+    }
+
+    #[test]
+    fn config_candidates_order() {
+        let c = config_candidates();
+        assert!(c[0].ends_with(format!("{APP_IDENTIFIER}/{CONFIG_FILE}")));
+        assert_eq!(c.last().unwrap(), &PathBuf::from(CONFIG_FILE));
     }
 
     #[test]
