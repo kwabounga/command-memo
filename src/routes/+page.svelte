@@ -39,6 +39,8 @@
 
     import {icons} from "$lib/icons";
     import {invoke} from "@tauri-apps/api/core";
+    import {listen} from "@tauri-apps/api/event";
+    import ClipboardPicker from "$lib/components/ClipboardPicker.svelte";
     import { currentWorkspace, initWorkspace } from '$lib/stores/workspace';
     import { updateInfo } from '$lib/stores/updater';
     import { checkForUpdate, applyUpdate } from '$lib/updater';
@@ -48,6 +50,24 @@
     let searchInput: HTMLInputElement | null = null;
 
     let search = "";
+
+    // presse-papier partagé (voir src-tauri/src/clipboard_share.rs)
+    let clipEnabled = false;
+    let showClipPicker = false;
+    let clipReloadKey = 0;
+
+    function openClipPicker() {
+        showClipPicker = true;
+        clipReloadKey++;
+    }
+    function closeClipPicker(hide: boolean) {
+        showClipPicker = false;
+        if (hide) {
+            appWindow?.hide();
+        } else {
+            focusInput(searchInput);
+        }
+    }
     let commands: any[] = [];
     let templates: any[] = [];
     let grouped: any[] = [];
@@ -147,6 +167,8 @@
      */
     function focusInput(_input: HTMLInputElement | null, andSelect = false) {
         if (!_input) return;
+        // le picker gère son propre focus : ne pas le lui voler (ex. refresh au montage)
+        if (showClipPicker) return;
 
         _input.focus();
         if(andSelect){
@@ -228,6 +250,8 @@
      * @param e
      */
     function handleKeydown(e: KeyboardEvent) {
+        // le picker du presse-papier partagé gère ses propres touches
+        if (showClipPicker) return;
         //e.stopPropagation();
         // Escape → close
         if (e.key === "Escape") {
@@ -461,6 +485,17 @@
     onMount( async () => {
         console.log("🟢 Svelte mounted");
         appWindow = getCurrentWindow();
+
+        // presse-papier partagé : on écoute avant de consommer un éventuel
+        // `clip-pick` émis au premier lancement (`--clip-pick`), avant le montage.
+        clipEnabled = await invoke<boolean>("share_enabled");
+        const unlistenClipPick = await listen("clip-pick", async () => {
+            await invoke("share_take_pending_pick");
+            openClipPicker();
+        });
+        if (await invoke<boolean>("share_take_pending_pick")) {
+            openClipPicker();
+        }
         getVersion().then(v => appVersion = v).catch(e => console.warn("getVersion failed:", e));
         const list_icons = await invoke<string[]>("list_user_icons");
         userIcons = new Set(list_icons);
@@ -492,7 +527,7 @@
 
         return () => {
             window.removeEventListener("keydown", handleKeydown);
-            // unlisten();
+            unlistenClipPick();
         };
     });
     async function onUpdateClick() {
@@ -664,6 +699,16 @@
                            placeholder="Recherche"
                            bind:value={search}
                            on:input={refresh}/>
+                    {#if clipEnabled}
+                        <span
+                                class="input-group-text clip-badge"
+                                title="Presse-papier partagé"
+                                role="button"
+                                tabindex="0"
+                                on:click={openClipPicker}
+                                on:keydown={(e) => (e.key === 'Enter' || e.key === ' ') && openClipPicker()}
+                        >📋</span>
+                    {/if}
                     {#if $updateInfo.available}
                         <span
                                 class="input-group-text update-badge"
@@ -757,6 +802,10 @@
 
 </Container>
 <!-- !container -->
+
+{#if showClipPicker}
+    <ClipboardPicker reloadKey={clipReloadKey} onClose={closeClipPicker}/>
+{/if}
 
 <!--delete Modal-->
 <BaseModal open={showDeleteModal} onClose={closeDeleteModal} title="Confirmer">

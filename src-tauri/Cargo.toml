@@ -35,6 +35,7 @@ tauri-plugin-process = "2"
 chacha20poly1305 = "0.10"
 argon2 = "0.5"
 gethostname = "1.1.0"
+tauri-plugin-notification = "2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2"

@@ -33,3 +33,16 @@ export type TemplateParams = {
 export type CmdItem =
     | (Command & { type: "command" })
     | (Template & { type: "template" })
+/** Entrée du presse-papier partagé (src-tauri/src/clipboard_share.rs). */
+export type ShareEntry = {
+    id: string,
+    host: string,
+    /** epoch ms */
+    ts: number,
+    text: string,
+}
+export type ShareList = {
+    entries: ShareEntry[],
+    /** fichiers présents mais indéchiffrables (autre passphrase ?) */
+    unreadable: number,
+}

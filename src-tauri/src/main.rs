@@ -235,6 +235,7 @@ fn show_clip_picker(app: &tauri::AppHandle) {
     } else {
         let _ = window.set_focus();
     }
+    clipboard_share::PENDING_PICK.store(true, Ordering::SeqCst);
     let _ = app.emit(clipboard_share::EVENT_PICK, ());
 }
 
@@ -295,6 +296,8 @@ fn main() {
         .plugin(tauri_plugin_autostart::Builder::new().build())
         // ✅ Clipboard Manager
         .plugin(tauri_plugin_clipboard_manager::init())
+        // ✅ Notifications (retour du push presse-papier partagé, fenêtre cachée)
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -332,6 +335,8 @@ fn main() {
             clipboard_share::share_push,
             clipboard_share::share_list,
             clipboard_share::share_delete,
+            clipboard_share::share_enabled,
+            clipboard_share::share_take_pending_pick,
         ])
         // ✅ SQL plugin
         .plugin(

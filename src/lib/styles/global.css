@@ -14,7 +14,8 @@
     overflow: hidden;
 }
 
-.update-badge {
+.update-badge,
+.clip-badge {
     cursor: pointer;
 }
 

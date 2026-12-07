@@ -25,6 +25,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -391,6 +392,21 @@ pub struct PushOutcome {
     pub message: String,
 }
 
+/// Mis à `true` quand le backend demande le picker. Le frontend le consomme
+/// à la réception de `clip-pick` *et* au montage : au premier lancement avec
+/// `--clip-pick`, l'événement part avant que la page n'écoute.
+pub static PENDING_PICK: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn share_enabled(state: tauri::State<'_, ClipState>) -> bool {
+    state.0.is_some()
+}
+
+#[tauri::command]
+pub fn share_take_pending_pick() -> bool {
+    PENDING_PICK.swap(false, Ordering::SeqCst)
+}
+
 fn store_from(state: &ClipState) -> std::result::Result<Arc<ShareStore>, String> {
     state
         .0
@@ -436,10 +452,12 @@ pub async fn share_delete(
 }
 
 /// Lit le presse-papier local et le pousse sur le partage, hors thread
-/// principal. Le résultat est émis en `clip-pushed` (toast côté UI) et logué.
+/// principal. La fenêtre reste cachée pendant un push : le résultat est donc
+/// signalé par une notification système (et émis en `clip-pushed`).
 pub fn push_local_clipboard(app: &tauri::AppHandle) {
     use tauri::{Emitter, Manager};
     use tauri_plugin_clipboard_manager::ClipboardExt;
+    use tauri_plugin_notification::NotificationExt;
 
     let app = app.clone();
     std::thread::spawn(move || {
@@ -464,6 +482,16 @@ pub fn push_local_clipboard(app: &tauri::AppHandle) {
         } else {
             eprintln!("⚠️ clip-push : {}", outcome.message);
         }
+        let _ = app
+            .notification()
+            .builder()
+            .title(if outcome.ok {
+                "📋 Presse-papier partagé"
+            } else {
+                "⚠️ Presse-papier partagé"
+            })
+            .body(&outcome.message)
+            .show();
         let _ = app.emit(EVENT_PUSHED, outcome);
     });
 }
