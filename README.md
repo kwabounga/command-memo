@@ -14,6 +14,7 @@
 * Organisation par icône/catégorie et par **workspaces** (optionnel)
 * Recherche rapide, accessible via un raccourci clavier global ou l'icône du tray
 * Mises à jour automatiques (voir plus bas selon la plateforme/le format installé)
+* **Presse-papier partagé** entre plusieurs postes (ex. Windows ↔ Linux) via un dossier réseau commun, chiffré — optionnel, voir [plus bas](#-presse-papier-partagé-optionnel)
 
 ---
 
@@ -89,16 +90,91 @@ Pour retrouver le même comportement (afficher/cacher la fenêtre) sous Wayland,
 
 Le champ `shortcut` n'a d'effet que sous Windows, macOS et Linux/X11 (voir la limitation Wayland ci-dessus). Les offsets (`offset_x`/`offset_y`) s'appliquent partout : ils décalent la fenêtre par rapport au coin du moniteur choisi (celui sous le curseur sous X11/Windows/macOS, le moniteur primaire sous Wayland).
 
-⚠️ Important : contrairement au dossier de données ci-dessus, `config.json` **n'est pas résolu par Tauri** — le code le cherche avec un chemin relatif, donc dans le **répertoire de travail courant au lancement du process**, pas dans un emplacement fixe.
+**Où placer `config.json`** — le premier fichier trouvé est utilisé (son chemin est affiché dans les logs au démarrage : `⚙️ config : …`) :
 
-* **Windows** : placer `config.json` dans le dossier d'installation, à côté du binaire (`.exe`). Ça fonctionne parce que le raccourci créé dans le menu Démarrer démarre avec ce dossier comme répertoire de travail.
-* **Linux** : **comportement non garanti actuellement**, ça dépend de comment l'app est lancée (terminal, entrée `.desktop`, autostart) et n'a pas encore été fiabilisé. Pistes :
-  * Lancer le binaire depuis un terminal en étant positionné dans le dossier où on veut mettre `config.json` (le cwd du terminal devient celui du process).
-  * Si un lanceur `.desktop` ou une entrée d'autostart est utilisée, vérifier/fixer son `Path=`/`WorkingDirectory=`.
-  * Une piste d'amélioration future serait de faire résoudre ce fichier par rapport au dossier de l'exécutable plutôt qu'au répertoire courant — pas encore fait.
+1. dans le dossier de config de l'app, à côté de la base de données (**recommandé**) :
+   * Linux : `~/.config/com.jychaillou.command-memo/config.json`
+   * Windows : `%APPDATA%\com.jychaillou.command-memo\config.json`
+2. à côté de l'exécutable (ex. dossier d'installation sous Windows) ;
+3. dans le répertoire courant au lancement (ancien comportement, conservé pour compatibilité — dépend de comment l'app est lancée).
+
+Le fichier n'est lu qu'au démarrage : quitter l'app (menu du tray → *Quit*) et la relancer après modification.
 
 Un listing des noms de touches valides pour `shortcut` se trouve ici :
 https://github.com/tauri-apps/global-hotkey/blob/c9913a97667b3e44cb000de384cd8937d5a0050a/src/hotkey.rs#L212
+
+---
+
+## 📋 Presse-papier partagé (optionnel)
+
+Permet de copier un texte sur un poste et de le coller sur un autre (typiquement Windows ↔ Linux, là où Deskflow/Synergy gèrent mal le presse-papier sous Wayland), en passant par un **dossier réseau commun** (partage SMB, NAS…).
+
+* **Envoyer** : copier normalement (`Ctrl+C`), puis déclencher le raccourci d'envoi → le contenu du presse-papier est écrit sur le partage, une notification confirme. Rien n'est envoyé automatiquement : on choisit ce qu'on partage.
+* **Récupérer** : sur l'autre poste, raccourci de sélection → liste des entrées (aperçu, poste d'origine, date) avec recherche. `↑`/`↓` pour naviguer, `Entrée` ou clic pour copier dans le presse-papier local (la fenêtre se cache), `Suppr` pour supprimer une entrée, `Échap` pour fermer. Le badge 📋 à côté de la recherche ouvre aussi cette liste, avec un bouton *⬆ Envoyer*.
+
+Chaque entrée est un fichier `.w2l` **chiffré** (ChaCha20-Poly1305, clé dérivée de la passphrase par Argon2) : sans la passphrase, le contenu est illisible sur le partage. Les anciennes entrées sont purgées automatiquement à chaque envoi.
+
+### Configuration
+
+À ajouter dans `config.json` ([emplacement](#config-raccourci-clavier--offsets)), **sur chaque poste** :
+
+```json
+{
+    "shortcut": "CmdOrControl+Alt+Space",
+    "clipboard_enabled": true,
+    "clipboard_share_path": "/chemin/vers/le/dossier/partagé",
+    "clipboard_passphrase": "une passphrase identique sur tous les postes",
+    "clipboard_retention_days": 7,
+    "clipboard_max_entries": 50,
+    "clipboard_push_shortcut": "CmdOrControl+Alt+C",
+    "clipboard_pick_shortcut": "CmdOrControl+Alt+V"
+}
+```
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `clipboard_enabled` | `false` | Active la fonctionnalité |
+| `clipboard_share_path` | — | Dossier commun (doit exister et être accessible en écriture) |
+| `clipboard_passphrase` | — | Clé de chiffrement, **identique sur tous les postes** |
+| `clipboard_retention_days` | `7` | Entrées plus anciennes supprimées (`0` = pas de limite) |
+| `clipboard_max_entries` | `50` | Nombre max d'entrées conservées (`0` = pas de limite) |
+| `clipboard_push_shortcut` / `clipboard_pick_shortcut` | — | Raccourcis globaux envoi / sélection (Windows, macOS, Linux/X11 uniquement) |
+
+⚠️ La passphrase est stockée **en clair** dans `config.json` : ne pas réutiliser un mot de passe important.
+
+**Chemin du partage** :
+
+* **Windows** : lettre de lecteur réseau (`"H:\\Partage\\w2l"`) ou chemin UNC (`"\\\\serveur\\partage\\w2l"`) — les `\` sont à doubler en JSON. Le chemin UNC est plus sûr si l'app démarre avec la session avant que le lecteur réseau soit reconnecté.
+* **Linux** : n'importe quel point de montage. Un partage ouvert depuis le gestionnaire de fichiers GNOME (`smb://serveur/partage/…`) est accessible sous `/run/user/1000/gvfs/smb-share:server=serveur,share=partage/…` — mais ce montage **n'existe que lorsqu'il a été ouvert dans la session** : après un redémarrage, ouvrir le partage dans Fichiers, sinon la liste affiche « Partage inaccessible ». Pour un montage permanent, passer par `cifs` dans `/etc/fstab`.
+
+### Raccourcis sous Linux/Wayland
+
+Comme pour le raccourci principal ([voir plus haut](#raccourci-clavier-sous-linuxwayland)), les raccourcis globaux ne fonctionnent pas sous Wayland : créer deux raccourcis personnalisés **au niveau du bureau** qui lancent :
+
+* `/usr/bin/command-memo --clip-push` → envoyer le presse-papier
+* `/usr/bin/command-memo --clip-pick` → ouvrir la liste
+
+L'instance déjà lancée reçoit l'action (aucune deuxième fenêtre ne s'ouvre). Sous GNOME, en ligne de commande :
+
+```bash
+K=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings
+S=org.gnome.settings-daemon.plugins.media-keys.custom-keybinding
+gsettings set $S:$K/clip-push/ name 'Clip push'
+gsettings set $S:$K/clip-push/ command '/usr/bin/command-memo --clip-push'
+gsettings set $S:$K/clip-push/ binding '<Control><Alt>c'
+gsettings set $S:$K/clip-pick/ name 'Clip pick'
+gsettings set $S:$K/clip-pick/ command '/usr/bin/command-memo --clip-pick'
+gsettings set $S:$K/clip-pick/ binding '<Control><Alt>v'
+# puis ajouter "$K/clip-push/" et "$K/clip-pick/" à la liste existante :
+gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
+gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[<liste existante>, '$K/clip-push/', '$K/clip-pick/']"
+```
+
+### En cas de problème
+
+* **« Partage inaccessible »** : le dossier n'existe pas ou n'est pas monté (voir ci-dessus).
+* **« aucune lisible : la passphrase est-elle la même… »** : les entrées ont été écrites avec une autre passphrase.
+* **Pas de badge 📋** : `clipboard_enabled` est faux, ou `clipboard_share_path`/`clipboard_passphrase` manque (message dans les logs au démarrage), ou `config.json` n'a pas été trouvé (vérifier la ligne `⚙️ config : …`).
 
 ---
 
@@ -141,7 +217,8 @@ command-memo/
 │   ├─ routes/           # UI principale (+page.svelte)
 │   └─ lib/              # db.ts (accès SQL brut), types.ts, components/, stores/, updater.ts
 ├─ src-tauri/            # Backend Rust/Tauri
-│   ├─ src/main.rs       # Toute la logique réelle (migrations SQL, tray, raccourci, positionnement fenêtre)
+│   ├─ src/main.rs       # Logique principale (config, migrations SQL, tray, raccourcis, args CLI, positionnement fenêtre)
+│   ├─ src/clipboard_share.rs # Presse-papier partagé : stockage chiffré sur le partage + commandes Tauri (tests unitaires)
 │   ├─ src/lib.rs        # Boilerplate de template inutilisé — à ignorer
 │   ├─ capabilities/     # Permissions ACL par plugin (main.json est la seule capability active)
 │   └─ tauri.conf.json   # Config fenêtre / CSP / plugins / bundle / updater
@@ -151,7 +228,9 @@ command-memo/
 └─ README.md
 ```
 
-Persistance : SQLite via `tauri-plugin-sql`, accédé **directement depuis le frontend** en SQL brut (`src/lib/db.ts`). Pas de couche CRUD côté Rust — les seules commandes Rust exposées au frontend sont `get_user_icon_dir` et `list_user_icons` (gestion des icônes custom).
+Persistance : SQLite via `tauri-plugin-sql`, accédé **directement depuis le frontend** en SQL brut (`src/lib/db.ts`). Pas de couche CRUD côté Rust — les commandes Rust exposées au frontend sont `get_user_icon_dir` et `list_user_icons` (gestion des icônes custom), plus les commandes `share_*` du presse-papier partagé (`clipboard_share.rs`).
+
+Tests : uniquement côté Rust, `cargo test` dans `src-tauri/` (stockage du presse-papier partagé, parsing des arguments, cohérence de l'identifiant d'app).
 
 ### Build / release
 
