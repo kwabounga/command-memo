@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard_share;
+
 use serde::Deserialize;
 
 fn default_offset_x() -> i32 {

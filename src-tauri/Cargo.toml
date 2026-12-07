@@ -32,7 +32,20 @@ tauri-plugin-fs = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+gethostname = "1.1.0"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2"
 
+[dev-dependencies]
+tempfile = "3"
+
+# Argon2 est ~50x plus lent sans optimisation : sans ça, `cargo test` et
+# `tauri dev` mettraient plusieurs secondes à dériver la clé du clipboard partagé.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
